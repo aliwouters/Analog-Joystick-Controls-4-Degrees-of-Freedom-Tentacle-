@@ -1,0 +1,131 @@
+#include <Servo.h>
+
+// ---- Pins ----
+const int SERVO1_PIN = 3;  // Motor 1
+const int SERVO2_PIN = 5;  // Motor 2
+const int JOY_X_PIN  = A0; // VRx (left/right)
+const int JOY_Y_PIN  = A1; // VRy (up/down)
+
+// ---- Behavior / tuning ----
+const int CENTER_ANGLE = 90;
+int DEADZONE = 40;         // analog units around 512
+int GAIN_DEG = 45;         // degrees away from center at full push
+const int CHANGE_STEP = 3; // deg per update for smoothing
+const unsigned long UPDATE_MS = 20;
+
+// ---- Live-mapping toggles (change via serial) ----
+bool AXIS_SWAP = false; // true -> X drives Servo2, Y drives Servo1
+bool INVERT_X  = true; // true -> reverse left/right
+bool INVERT_Y  = false;  // true -> reverse up/down (flip if your “up” is down)
+
+// ---------------------------------------------------
+Servo servo1, servo2;
+int current1 = CENTER_ANGLE, current2 = CENTER_ANGLE;
+unsigned long lastUpdate = 0;
+
+int withDeadzone(int v, int center, int dead) {
+  int d = v - center;
+  if (abs(d) <= dead) return 0;
+  return (d > 0) ? (d - dead) : (d + dead);
+}
+
+float stickUnit(int raw, int dead) {
+  int d = withDeadzone(raw, 512, dead);
+  float denom = float(512 - dead);
+  if (denom < 1) denom = 1;
+  float u = float(d) / denom;         // -1..+1
+  if (u > 1) u = 1;
+  if (u < -1) u = -1;
+  return u;
+}
+
+void printStatus() {
+  Serial.print("AXIS_SWAP="); Serial.print(AXIS_SWAP);
+  Serial.print(" INVERT_X="); Serial.print(INVERT_X);
+  Serial.print(" INVERT_Y="); Serial.print(INVERT_Y);
+  Serial.print(" DEADZONE="); Serial.print(DEADZONE);
+  Serial.print(" GAIN_DEG="); Serial.println(GAIN_DEG);
+}
+
+void handleSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 's' || c == 'S') { AXIS_SWAP = !AXIS_SWAP; printStatus(); }
+    else if (c == 'x' || c == 'X') { INVERT_X = !INVERT_X; printStatus(); }
+    else if (c == 'y' || c == 'Y') { INVERT_Y = !INVERT_Y; printStatus(); }
+    else if (c == '?') { printStatus(); }
+    else if (c == 'd') {
+      int val = Serial.parseInt();
+      if (val > 0 && val < 200) { DEADZONE = val; }
+      printStatus();
+    } else if (c == 'g') {
+      int val = Serial.parseInt();
+      if (val >= 10 && val <= 90) { GAIN_DEG = val; }
+      printStatus();
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  unsigned long t0 = millis();
+  while (!Serial && millis() - t0 < 1500) { }
+
+  servo1.attach(SERVO1_PIN);
+  servo2.attach(SERVO2_PIN);
+  delay(150);
+
+  servo1.write(CENTER_ANGLE);
+  servo2.write(CENTER_ANGLE);
+
+  Serial.println("Joystick→Tentacle ready. D3/D5 servos, A0/A1 joystick.");
+  Serial.println("Keys: s=swap axes, x=invert X, y=invert Y, dNN=deadzone, gNN=gain, ?=status");
+  printStatus();
+}
+
+void loop() {
+  handleSerial();
+
+  int rawX = analogRead(JOY_X_PIN);
+  int rawY = analogRead(JOY_Y_PIN);
+
+  // Live raw debug to confirm wiring: move one axis at a time
+  static unsigned long lastRaw = 0;
+  if (millis() - lastRaw >= 200) {
+    lastRaw = millis();
+    Serial.print("rawX="); Serial.print(rawX);
+    Serial.print(" rawY="); Serial.println(rawY);
+  }
+
+  float ux = stickUnit(rawX, DEADZONE);
+  float uy = stickUnit(rawY, DEADZONE);
+
+  if (INVERT_X) ux = -ux;
+  if (INVERT_Y) uy = -uy;
+
+  int angleX = CENTER_ANGLE + int(ux * GAIN_DEG);
+  int angleY = CENTER_ANGLE + int(uy * GAIN_DEG);
+
+  int target1 = AXIS_SWAP ? angleY : angleX;
+  int target2 = AXIS_SWAP ? angleX : angleY;
+
+  unsigned long now = millis();
+  if (now - lastUpdate >= UPDATE_MS) {
+    lastUpdate = now;
+
+    if (abs(target1 - current1) > CHANGE_STEP)
+      current1 += (target1 > current1) ? CHANGE_STEP : -CHANGE_STEP;
+    else
+      current1 = target1;
+
+    if (abs(target2 - current2) > CHANGE_STEP)
+      current2 += (target2 > current2) ? CHANGE_STEP : -CHANGE_STEP;
+    else
+      current2 = target2;
+
+    current1 = constrain(current1, 0, 180);
+    current2 = constrain(current2, 0, 180);
+    servo1.write(current1);
+    servo2.write(current2);
+  }
+}
